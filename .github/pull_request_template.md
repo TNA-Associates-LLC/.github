@@ -2,9 +2,12 @@
 
 ## Issue
 Closes #<n>
-<!-- Partial work: "Part of #<n>" or "Refs #<n>". Another repo: "Closes TNA-Associates-LLC/<repo>#<n>".
-     Keywords only close an issue when this PR merges into the default branch;
-     PRs into hub or integration branches use "Part of #<n>" or "Refs #<n>". -->
+Part of #<parent>
+<!-- "Closes #<task>": the issue this PR finishes. "Part of #<parent>": the parent it advances.
+     GitHub closes the task when this PR merges into the repo's default branch (staging, or develop
+     in governance repos): that is when the task is done. Partial work: delete the Closes line, keep Part of.
+     Another repo: "Closes TNA-Associates-LLC/<repo>#<n>" / "Part of TNA-Associates-LLC/<repo>#<n>".
+     Branch: issue/<n>-slug. -->
 
 ## What changes
 <!-- One or two lines per file or area. -->
