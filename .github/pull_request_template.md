@@ -1,12 +1,12 @@
-<!-- Cards move by these keywords and the board's workflows, never by hand. -->
+<!-- Link issues with "Part of" lines only (see the note under Issue). -->
 
 ## Issue
-Closes #<n>
+Part of #<task>
 Part of #<parent>
-<!-- "Closes #<task>": the issue this PR finishes. "Part of #<parent>": the parent it advances.
-     GitHub closes the task when this PR merges into the repo's default branch (staging, or develop
-     in governance repos): that is when the task is done. Partial work: delete the Closes line, keep Part of.
-     Another repo: "Closes TNA-Associates-LLC/<repo>#<n>" / "Part of TNA-Associates-LLC/<repo>#<n>".
+<!-- Closed means live (R-CLOSED-LIVE, Dec 5). Never write Closes, Fixes or Resolves: merging into the
+     default branch (staging, or develop in governance repos) would close the task before it is live.
+     After the merge, the task's Status moves to In Staging (Merged on governance boards); the release
+     step closes it with a link to the release PR. Another repo: "Part of TNA-Associates-LLC/<repo>#<n>".
      Branch: issue/<n>-slug. -->
 
 ## What changes
