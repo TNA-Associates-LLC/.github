@@ -1,10 +1,13 @@
-<!-- Cards move by these keywords and the board's workflows, never by hand. -->
+<!-- Link issues with "Part of" lines only (see the note under Issue). -->
 
 ## Issue
-Closes #<n>
-<!-- Partial work: "Part of #<n>" or "Refs #<n>". Another repo: "Closes TNA-Associates-LLC/<repo>#<n>".
-     Keywords only close an issue when this PR merges into the default branch;
-     PRs into hub or integration branches use "Part of #<n>" or "Refs #<n>". -->
+Part of #<task>
+Part of #<parent>
+<!-- Closed means live (R-CLOSED-LIVE, Dec 5). Never write Closes, Fixes or Resolves: merging into the
+     default branch (staging, or develop in governance repos) would close the task before it is live.
+     After the merge, the task's Status moves to In Staging (Merged on governance boards); the release
+     step closes it with a link to the release PR. Another repo: "Part of TNA-Associates-LLC/<repo>#<n>".
+     Branch: issue/<n>-slug. -->
 
 ## What changes
 <!-- One or two lines per file or area. -->
