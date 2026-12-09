@@ -1,28 +1,15 @@
-<!-- Link issues with "Part of" lines only (see the note under Issue). -->
+Part of #<issue>
+<!-- Link the issue this work belongs to with "Part of". Don't write Closes, Fixes or Resolves:
+     an issue closes only when the change is live. -->
 
-## Issue
-Part of #<task>
-Part of #<parent>
-<!-- Closed means live (R-CLOSED-LIVE, Dec 5). Never write Closes, Fixes or Resolves: merging into the
-     default branch (staging, or develop in governance repos) would close the task before it is live.
-     After the merge, the task's Status moves to In Staging (Merged on governance boards); the release
-     step closes it with a link to the release PR. Another repo: "Part of TNA-Associates-LLC/<repo>#<n>".
-     Branch: issue/<n>-slug. -->
+## What changed
+<!-- A few plain lines. -->
 
-## What changes
-<!-- One or two lines per file or area. -->
+## Why
+<!-- The reason, in one or two lines. -->
 
-## Checks run
-<!-- Each command and the lines of its output that show the result. "Passed" alone isn't evidence. -->
-```
-$ <command>
-<output>
-```
+## How you checked it
+<!-- What you ran or clicked, and what you saw. -->
 
-## Reviewer
-<!-- Who verifies this. Never the code author (whoever wrote the code, not whoever opened the PR). -->
-- Author:
-- Reviewer:
-
-## Out of scope
-<!-- What this PR deliberately leaves out, and where it's tracked. -->
+## Screenshots
+<!-- Only if something looks different: before and after. -->
