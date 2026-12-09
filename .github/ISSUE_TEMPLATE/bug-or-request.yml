@@ -1,0 +1,33 @@
+name: Bug or request
+description: Report something that's broken, or ask for something new.
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Is this a bug or a request?
+      options:
+        - Bug (something works wrong today)
+        - Request (something new or different)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, or what do you need?
+      description: A few plain lines.
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where?
+      description: The page, screen or link.
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should happen instead?
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Drag images here if it helps.
