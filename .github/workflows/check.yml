@@ -1,0 +1,29 @@
+# Tests for this repo's own pull requests (tna-harness#35). Required on develop and main. No path filters, so it always reports.
+name: check
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: The checker matches the sha256 pinned in cc-config-lint.yml
+        run: |
+          set -euo pipefail
+          want="$(grep -A4 'checker-sha256:' .github/workflows/cc-config-lint.yml | grep -oE '[0-9a-f]{64}' | head -1)"
+          echo "${want}  scripts/check-claude-config" | sha256sum -c -
+      - name: The checker passes a good agent file and fails a bad one
+        run: |
+          set -euo pipefail
+          t="$(mktemp -d)"
+          mkdir -p "$t/good/.claude/agents" "$t/bad/.claude/agents"
+          printf -- '---\nname: sample\ndescription: A sample agent.\ntools: Read\n---\nBody.\n' > "$t/good/.claude/agents/sample.md"
+          printf -- '---\nname: sample\nowner: nobody\n---\nBody.\n' > "$t/bad/.claude/agents/sample.md"
+          bash scripts/check-claude-config "$t/good"
+          if bash scripts/check-claude-config "$t/bad"; then echo "::error::the checker passed a bad file"; exit 1; fi
