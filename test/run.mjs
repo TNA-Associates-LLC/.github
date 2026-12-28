@@ -76,11 +76,11 @@ function world({ cards = [], commits = [], prsBySha = {}, subs = {}, fail = {} }
   w.core = { info: t => w.log.push(t), warning: t => w.log.push(t), setFailed: t => { w.failed = t; }, summary };
   const ctx = payload => ({ repo: { owner: 'org', repo: 'site' }, payload });
   w.release = pr => mark(w.github, ctx({ pull_request: { merged: true, base: { ref: 'main' }, body: '', merge_commit_sha: 'merge', ...pr, head: { ref: 'staging', sha: 'head', ...pr.head } } }), w.core);
-  // An edit: by default the last tick on the card is the one that was just made.
-  w.edit = (n, from) => {
+  // An edit: by default it ticked the "Verified in production" box. `issue` changes the event's copy of the card.
+  w.edit = (n, from, issue = {}) => {
     const body = w.cards.get(n).body;
-    const at = body.search(/\[x\](?![\s\S]*\[x\])/i);
-    return close(w.github, ctx({ issue: { number: n, body }, changes: { body: { from: from ?? `${body.slice(0, at + 1)} ${body.slice(at + 2)}` } } }), w.core);
+    const old = body.replace(/\[x\](?= (?:AC-\d+:? ?)?verified in production)/i, '[ ]');
+    return close(w.github, ctx({ issue: { number: n, body, ...issue }, changes: { body: { from: from ?? old } } }), w.core);
   };
   w.said = n => (w.comments[n] || []).map(c => c.body);
   w.has = n => w.cards.get(n).labels.some(l => l.name === 'released');
@@ -249,59 +249,101 @@ const tests = {
     await w.edit(12);
     assert.equal(w.calls.length, 2);
   },
+  'an old run started again does not close a card reopened since': async () => {
+    const w = world({ cards: [card(12, { labels: RELEASED, body: DONE, state_reason: 'reopened' })] });
+    await w.edit(12);
+    assert.deepEqual(w.calls, []);
+    assert.match(w.log.join(), /reopened after this edit/);
+    await w.edit(12, undefined, { state_reason: 'reopened' });
+    assert.equal(w.cards.get(12).state, 'closed');
+  },
+  'ticking another box after the production box does not close': async () => {
+    const w = world({ cards: [card(12, { labels: RELEASED, body: DONE })] });
+    await w.edit(12, DONE.replace('[x] AC-1', '[ ] AC-1'));
+    assert.deepEqual(w.calls, []);
+  },
+  'a production box added already ticked does not close': async () => {
+    const w = world({ cards: [card(12, { labels: RELEASED, body: DONE })] });
+    await w.edit(12, '## Done when [AC]\n- [x] AC-1 works\n');
+    assert.deepEqual(w.calls, []);
+  },
+  'swapping a ticked box for the only open copy does not close': async () => {
+    const w = world({ cards: [card(12, { labels: RELEASED, body: DONE })] });
+    await w.edit(12, `${DONE}- [ ] Verified in production\n`);
+    assert.deepEqual(w.calls, []);
+  },
   'reopened card: other edits leave it open; untick and tick closes it': async () => {
     const w = world({ cards: [card(12, { labels: RELEASED, body: `${DONE}\nmore` })] });
     await w.edit(12, DONE);
     assert.deepEqual(w.calls, []);
-    assert.match(w.log.join(), /already complete before this edit/);
+    assert.match(w.log.join(), /did not tick "Verified in production"/);
+    // Adding an open box and then deleting it leaves the old tick in place.
+    await w.edit(12, `${DONE}- [ ] AC-3 fix\n`);
+    assert.deepEqual(w.calls, []);
     await w.edit(12);
     assert.equal(w.cards.get(12).state, 'closed');
   },
 };
 
+// Each card body, and the reason the log must give.
+const OPEN = /box\(es\) not ticked/, UNSURE = /not a plain bullet/, NOT_LAST = /not the last box/, NONE = /no "Verified/, TWO = /more than one/;
+const LIVE = '- [x] Verified in production';
 const staysOpen = {
-  'last box unticked': [{}],
-  'an earlier box unticked': [{ body: '## [AC]\n- [ ] one\n- [x] Verified in production' }],
-  'an unticked box under a sub-heading of [AC]': [{ body: '## [AC]\n### Phone\n- [ ] one\n### All\n- [x] Verified in production' }],
-  'an unticked box in a second [AC] section': [{ body: '## [AC] a\n- [ ] one\n## Notes\n## [AC] b\n- [x] Verified in production' }],
-  'bold Done when with an open box, and a new [AC] section added': [{ body: '**Done when**\n- [ ] one\n\n## [AC]\n- [x] Verified in production' }],
-  'an unticked box outside any list': [{ body: `- [ ] stray\n\n${DONE}` }],
-  'an unticked quoted box': [{ body: '## [AC]\n> - [ ] one\n\n- [x] Verified in production' }],
-  'an unticked box after a one-line ```x```': [{ body: '## [AC]\n```x```\n- [ ] one\n```x```\n- [x] Verified in production' }],
-  'an unticked box after a fence that never closes': [{ body: '## [AC]\n- a\n  ```\n- [ ] one\n- [x] Verified in production' }],
-  'an unticked box between fences of two list items': [{ body: '## [AC]\n- a\n  ```\n- [ ] one\n- b\n  ```\n- [x] Verified in production' }],
-  'last box says "Not verified in production yet"': [{ body: '## [AC]\n- [x] Not verified in production yet' }],
-  'last box says more than the exact words': [{ body: '## [AC]\n- [x] Verified in production on Monday' }],
-  'no released label': [{ body: DONE, labels: [] }],
-  'open sub-issue': [{ body: DONE }, { 12: [{ state: 'open' }] }],
-  'sub-issue this token cannot see': [{ body: DONE, sub_issues_summary: { total: 1, completed: 0 } }],
-  'last box is not "Verified in production"': [{ body: '## [AC]\n- [x] Verified in production\n- [x] AC-2' }],
-  'the box is only inside a code fence': [{ body: '## [AC]\n```\n- [x] Verified in production\n```' }],
-  'no [AC] section': [{ body: '- [x] Verified in production' }],
-  'type Epic': [{ body: DONE, type: type('Epic') }],
-  'no type': [{ body: DONE, type: null }],
+  'last box unticked': [OPEN, {}],
+  'an earlier box unticked': [OPEN, { body: `## [AC]\n- [ ] one\n${LIVE}` }],
+  'an unticked box under a sub-heading of [AC]': [OPEN, { body: `## [AC]\n### Phone\n- [ ] one\n### All\n${LIVE}` }],
+  'an unticked box in a second [AC] section': [OPEN, { body: `## [AC] a\n- [ ] one\n## Notes\n## [AC] b\n${LIVE}` }],
+  'bold Done when with an open box, and a new [AC] section added': [OPEN, { body: `**Done when**\n- [ ] one\n\n## [AC]\n${LIVE}` }],
+  'an unticked box outside any list': [OPEN, { body: `- [ ] stray\n\n${DONE}` }],
+  'an unticked quoted box': [OPEN, { body: `## [AC]\n> - [ ] one\n\n${LIVE}` }],
+  'an unticked box after a one-line ```x```': [OPEN, { body: `## [AC]\n\`\`\`x\`\`\`\n- [ ] one\n\`\`\`x\`\`\`\n${LIVE}` }],
+  'an unticked sample box in a code fence': [OPEN, { body: `\`\`\`md\n- [ ] sample\n\`\`\`\n${DONE}` }],
+  'an unticked box in a comment': [OPEN, { body: `<!--\n- [ ] sample\n-->\n\n${DONE}` }],
+  'an unticked box in a footnote': [OPEN, { body: `${DONE}\n[^1]: - [ ] one` }],
+  'review case: a fence that opens on a list line': [/not ticked|not a plain/, { body: `## [AC]\n1. \`\`\`bash\n   npm test\n   \`\`\`\n   - [ ] passes\n   \`\`\`\n   output\n   \`\`\`\n${LIVE}` }],
+  'review case: an indented line of backticks inside a fence': [/not ticked|not a plain/, { body: `## [AC]\n\`\`\`\ncode\n    \`\`\`\n\`\`\`\n- [ ] one\n\`\`\`\nx\n\`\`\`\n${LIVE}` }],
+  'production box in a code fence': [UNSURE, { body: `## [AC]\n\`\`\`\n${LIVE}\n\`\`\`` }],
+  'production box after a fence that never closes': [UNSURE, { body: `## [AC]\n\`\`\`\nx\n\n${LIVE}` }],
+  'production box in the second fence of a list that ended early': [UNSURE, { body: `## [AC]\n- a\n  \`\`\`\n- b\n\n  \`\`\`\n${LIVE}` }],
+  'production box after a fence line inside a comment': [UNSURE, { body: `## [AC]\n<!--\n\`\`\`\n-->\n\`\`\`\n${LIVE}` }],
+  'production box in a comment': [UNSURE, { body: `## [AC]\n<!--\n${LIVE}\n-->` }],
+  'production box in raw HTML': [UNSURE, { body: `## [AC]\n<details>\n${LIVE}\n</details>` }],
+  'production box in raw HTML after an empty quote line': [UNSURE, { body: `</details>\n>\n## [AC]\n- a\n${LIVE}` }],
+  'production box in <pre>': [UNSURE, { body: `## [AC]\n<pre>\n\n${LIVE}\n</pre>` }],
+  'production box quoted': [UNSURE, { body: `> ## [AC]\n> ${LIVE}` }],
+  'production box indented as code': [UNSURE, { body: `## [AC]\n\n    ${LIVE}` }],
+  'two production boxes': [TWO, { body: `## [AC]\n${LIVE}\n${LIVE}` }],
+  'a sample production box in code, next to the real one': [TWO, { body: `\`\`\`\n${LIVE}\n\`\`\`\n## [AC]\n${LIVE}` }],
+  'last box says "Not verified in production yet"': [NONE, { body: '## [AC]\n- [x] Not verified in production yet' }],
+  'last box says more than the exact words': [NONE, { body: '## [AC]\n- [x] Verified in production on Monday' }],
+  'last box is not "Verified in production"': [NOT_LAST, { body: `## [AC]\n${LIVE}\n- [x] AC-2` }],
+  'no [AC] section': [NOT_LAST, { body: LIVE }],
+  'the [AC] heading is only in a code fence': [NOT_LAST, { body: `\`\`\`\n## [AC]\n\`\`\`\n${LIVE}` }],
+  'no released label': [/no label/, { body: DONE, labels: [] }],
+  'open sub-issue': [/parent card/, { body: DONE }, { 12: [{ state: 'open' }] }],
+  'closed sub-issue': [/parent card/, { body: DONE, sub_issues_summary: { total: 1, completed: 1 } }, { 12: [{ state: 'closed' }] }],
+  'closed sub-issue, summary missing': [/parent card/, { body: DONE, sub_issues_summary: undefined }, { 12: [{ state: 'closed' }] }],
+  'sub-issue this token cannot see': [/parent card/, { body: DONE, sub_issues_summary: { total: 1, completed: 1 } }],
+  'type Epic': [/type Epic/, { body: DONE, type: type('Epic') }],
+  'no type': [/no issue type/, { body: DONE, type: null }],
 };
-for (const [name, [over, subs]] of Object.entries(staysOpen)) tests[`edit: ${name} does nothing`] = async () => {
+for (const [name, [why, over, subs]] of Object.entries(staysOpen)) tests[`stays open: ${name}`] = async () => {
   const w = world({ cards: [card(12, { labels: RELEASED, ...over })], subs });
   await w.edit(12);
   assert.deepEqual(w.calls, []);
   assert.match(w.log.join(), /stays open/);
-};
-tests['edit: closed sub-issues do not block'] = async () => {
-  const w = world({ cards: [card(12, { labels: RELEASED, body: DONE, sub_issues_summary: { total: 1, completed: 0 } })], subs: { 12: [{ state: 'closed' }] } });
-  await w.edit(12);
-  assert.equal(w.cards.get(12).state, 'closed');
+  assert.match(w.log.join(), why);
 };
 
 for (const [name, body] of Object.entries({
   'heading Done when': '### Done when\n- [x] AC-1: Verified in production.',
-  'bold **Done when**': '**Done when**\n- [x] one\n- [x] verified in production\n\n**Notes:** none',
-  'bold **Done when:**': '**Done when:**\n1. [x] AC-4 Verified in production',
-  'quoted list, and an unticked box inside a closed fence': '> ## [AC]\n> - [x] Verified in production\n\n```md\n- [ ] sample\n```',
-})) tests[`edit: ${name} closes`] = async () => {
+  'bold **Done when**': `**Done when**\n- [x] one\n${LIVE.toLowerCase()}\n\n**Notes:** none`,
+  'bold **Done when:**': '**Done when:**\n- [x] one\n* [x] AC-4 Verified in production',
+  'ordinary code, comments and HTML before the list': `<!-- form -->\n1. \`\`\`bash\n   npm test\n   \`\`\`\n\n\`\`\`\`md\n> site build\n\`\`\`js\n\`\`\`\`\n<details>\nx\n</details>\n\n<!--\nnote\n-->\n${DONE}`,
+})) tests[`closes: ${name}`] = async () => {
   const w = world({ cards: [card(12, { labels: RELEASED, body })] });
   await w.edit(12);
-  assert.equal(w.cards.get(12).state, 'closed');
+  assert.equal(w.cards.get(12).state, 'closed', w.log.join());
 };
 
 // Checks on the file itself.
