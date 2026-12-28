@@ -48,7 +48,7 @@ jobs:
 
             // --- shared (keep both copies identical; the test compares them)
             // Reads the checkboxes. Two rules keep a doubtful card open:
-            // 1. Every unticked box counts, wherever it is: code samples, quotes and comments too.
+            // 1. Every unticked box counts, wherever it is: code samples, inline code, quotes and comments too.
             // 2. The production box counts only as a plain bullet that surely renders. `sure` turns false inside code,
             //    comments and raw HTML, and for the rest of the card once a fence is hard to follow.
             // The done-when list starts at a ## or ### heading, or a bold label, that says [AC] or "Done when". A heading's
@@ -56,7 +56,7 @@ jobs:
             const readCard = body => {
               const names = /\\?\[AC\\?\]|\bdone when\b/i, BOLD = 7;
               const boxes = [];
-              let open = 0, level = 0, hasList = false, fence = null, comment = false, html = false, lost = false;
+              let level = 0, hasList = false, fence = null, comment = false, html = false, lost = false;
               for (const m of (body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
                 const line = m[1];
                 const pad = line.match(/^[\s>]*/)[0];
@@ -99,13 +99,14 @@ jobs:
                   }
                 }
 
-                open += [...line.matchAll(/(?:^|[^\w`])(?:[-*+]|\d+[.)])\s+\[\s\]/g)].length;
                 const box = line.match(/^([\s>]*(?:(?:[-*+]|\d+[.)])[\s>]+)+\[)([\sxX])\]\s*(.*)$/);
                 if (box) boxes.push({
                   ticked: /x/i.test(box[2]), at: m.index + box[1].length, text: box[3].trim(), listed: level > 0,
                   sure: sure && /^ {0,3}[-*+] {1,4}\[[ xX]\]\s/.test(line), hidden: hidden || !!fence,
                 });
               }
+              // Over the whole body, because a list marker and its box can sit on two lines.
+              const open = [...(body || '').matchAll(/(?:[-*+]|\d[.)])[\s>]+\[\s\]/g)].length;
               return { boxes, open, hasList };
             };
             const isLive = b => /^(AC-\d+:?\s*)?verified in production\.?$/i.test(b.text);
@@ -251,7 +252,7 @@ jobs:
 
             // --- shared (keep both copies identical; the test compares them)
             // Reads the checkboxes. Two rules keep a doubtful card open:
-            // 1. Every unticked box counts, wherever it is: code samples, quotes and comments too.
+            // 1. Every unticked box counts, wherever it is: code samples, inline code, quotes and comments too.
             // 2. The production box counts only as a plain bullet that surely renders. `sure` turns false inside code,
             //    comments and raw HTML, and for the rest of the card once a fence is hard to follow.
             // The done-when list starts at a ## or ### heading, or a bold label, that says [AC] or "Done when". A heading's
@@ -259,7 +260,7 @@ jobs:
             const readCard = body => {
               const names = /\\?\[AC\\?\]|\bdone when\b/i, BOLD = 7;
               const boxes = [];
-              let open = 0, level = 0, hasList = false, fence = null, comment = false, html = false, lost = false;
+              let level = 0, hasList = false, fence = null, comment = false, html = false, lost = false;
               for (const m of (body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
                 const line = m[1];
                 const pad = line.match(/^[\s>]*/)[0];
@@ -302,13 +303,14 @@ jobs:
                   }
                 }
 
-                open += [...line.matchAll(/(?:^|[^\w`])(?:[-*+]|\d+[.)])\s+\[\s\]/g)].length;
                 const box = line.match(/^([\s>]*(?:(?:[-*+]|\d+[.)])[\s>]+)+\[)([\sxX])\]\s*(.*)$/);
                 if (box) boxes.push({
                   ticked: /x/i.test(box[2]), at: m.index + box[1].length, text: box[3].trim(), listed: level > 0,
                   sure: sure && /^ {0,3}[-*+] {1,4}\[[ xX]\]\s/.test(line), hidden: hidden || !!fence,
                 });
               }
+              // Over the whole body, because a list marker and its box can sit on two lines.
+              const open = [...(body || '').matchAll(/(?:[-*+]|\d[.)])[\s>]+\[\s\]/g)].length;
               return { boxes, open, hasList };
             };
             const isLive = b => /^(AC-\d+:?\s*)?verified in production\.?$/i.test(b.text);
@@ -328,6 +330,8 @@ jobs:
             // --- end shared
 
             const stay = why => core.info(`#${n} stays open: ${why}.`);
+            // A re-run replays an old edit, and the card may have been reopened since. Only a first run may close.
+            if (process.env.GITHUB_RUN_ATTEMPT !== '1') return stay('this is a re-run; untick the last box and tick it again');
             const before = context.payload.changes && context.payload.changes.body;
             if (!before) return stay('the body did not change');
             const after = notReady(context.payload.issue.body);
@@ -341,7 +345,7 @@ jobs:
             const type = card.type ? card.type.name : null;
             if (card.number !== n || card.pull_request) return stay('not a card in this repo');
             if (card.state !== 'open') { core.info(`#${n} is already closed.`); return; }
-            // An old run started again by hand must not close a card that was reopened since.
+            // A first run that started late must not close a card that was reopened since.
             if (card.state_reason === 'reopened' && context.payload.issue.state_reason !== 'reopened') return stay('it was reopened after this edit');
             if (!(card.labels || []).some(l => (l.name || l) === LABEL)) return stay(`no label ${LABEL}`);
             if (!TYPES.includes(type)) return stay(type ? `type ${type} is never closed here` : 'no issue type');
