@@ -3,8 +3,9 @@
 #   1. mark-released   A PR merges into main. Every open card its work names with "Part of #n" gets the label
 #                      `released` and one comment that asks for a live check. Nothing closes. A "Verified in
 #                      production" box ticked before the merge is unticked.
-#   2. close-verified  Someone edits a `released` card. The edit that ticks the last open box closes the card,
-#                      if the done-when list ends with "Verified in production". Otherwise the log says why not.
+#   2. close-verified  Someone edits a `released` card. The edit that ticks "Verified in production" closes the
+#                      card, if that is the last box of its done-when list, every other box is ticked and it
+#                      has no sub-issues. Otherwise the card stays open and the log says why.
 #
 # Caller file: docs/caller-example.yml. Setup, limits and undo: docs/close-when-live.md. Tests: node test/run.mjs.
 # The caller's token reaches only the caller's repo, so cards in other repos are listed for a person to close.
@@ -46,66 +47,80 @@ jobs:
             const problems = [];
 
             // --- shared (keep both copies identical; the test compares them)
-            // Finds every checkbox and marks the ones in the done-when list. That list starts at a ## or ### heading,
-            // or a bold label, that says [AC] or "Done when". A heading's list ends at the next heading of the same or
-            // a higher level; a bold label's list ends at any heading or the next bold label.
-            // Closed code fences and HTML comments are skipped. An unclosed one counts as text, so it hides nothing.
+            // Reads the checkboxes. Two rules keep a doubtful card open:
+            // 1. Every unticked box counts, wherever it is: code samples, quotes and comments too.
+            // 2. The production box counts only as a plain bullet that surely renders. `sure` turns false inside code,
+            //    comments and raw HTML, and for the rest of the card once a fence is hard to follow.
+            // The done-when list starts at a ## or ### heading, or a bold label, that says [AC] or "Done when". A heading's
+            // list ends at the next heading of the same or a higher level; a bold label's at any heading or bold label.
             const readCard = body => {
-              const rows = [...(body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)].map(m => {
-                const quote = m[1].match(/^(?: {0,3}>[ \t]?)*/)[0];
-                const text = m[1].slice(quote.length);
-                return { at: m.index + quote.length, depth: quote.split('>').length, indent: text.search(/\S|$/), text };
-              });
-              const blockEnd = (i, isEnd) => {
-                for (let j = i + 1; j < rows.length; j++) {
-                  if (rows[j].depth !== rows[i].depth || (rows[j].text.trim() && rows[j].indent < rows[i].indent)) return 0;
-                  if (isEnd(rows[j].text)) return j;
-                }
-                return 0;
-              };
               const names = /\\?\[AC\\?\]|\bdone when\b/i, BOLD = 7;
               const boxes = [];
-              let level = 0, hasList = false;
-              for (let i = 0; i < rows.length; i++) {
-                const { text, at } = rows[i];
-                const fence = text.match(/^\s*(`{3,}(?!.*`)|~{3,})/);
+              let open = 0, level = 0, hasList = false, fence = null, comment = false, html = false, lost = false;
+              for (const m of (body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
+                const line = m[1];
+                const pad = line.match(/^[\s>]*/)[0];
+                const lead = line.match(/^(?:[\s>]|(?:[-*+]|\d+[.)])(?=\s))*/)[0];
+                const rest = line.slice(lead.length);
+                const quotes = t => t.split('>').length;
+                const run = rest.match(/^(`{3,}|~{3,})(.*)$/);
+                const hidden = !!fence || comment || html;
                 if (fence) {
-                  const f = fence[1];
-                  const end = blockEnd(i, t => { const c = t.trim(); return c.length >= f.length && c === f[0].repeat(c.length); });
-                  if (end) { i = end; continue; }
+                  // Left the quote or list item that holds the fence: a renderer ends the fence there.
+                  if (quotes(pad) < fence.quotes || (pad !== line && pad.length < fence.col)) lost = true;
+                  if (run && run[1][0] === fence.mark && run[1].length >= fence.size) {
+                    if (!run[2].trim() && lead === pad && pad.length === fence.col) fence = null;
+                    else lost = true;
+                  }
+                } else if (run && !(run[1][0] === '`' && run[2].includes('`'))) {
+                  if (comment || html || lead.includes('\t')) lost = true;
+                  fence = { mark: run[1][0], size: run[1].length, col: lead.length, quotes: quotes(lead) };
+                } else {
+                  if (/^<(?:pre|script|style|textarea|\?|!\[)/i.test(rest)) lost = true;
+                  if (!line.trim()) html = false;
+                  else if (/^<\/?[a-z][\w-]*(?:[\s/>]|$)/i.test(rest)) html = true;
+                  const from = line.lastIndexOf('<!--'), to = line.lastIndexOf('-->');
+                  if (from > to) comment = true;
+                  else if (to >= 0) comment = false;
                 }
-                if (/^ {0,3}<!--/.test(text)) {
-                  if (text.includes('-->')) continue;
-                  const end = blockEnd(i, t => t.includes('-->'));
-                  if (end) { i = end; continue; }
+                const sure = !hidden && !fence && !comment && !html && !lost;
+
+                if (!hidden && !fence) {
+                  const text = line.replace(/^(?: {0,3}>[ \t]?)*/, '');
+                  const heading = text.match(/^ {0,3}(#{1,6})\s+(.*)$/);
+                  const bold = text.match(/^ {0,3}(\*\*|__)(.+?)\1(.*)$/);
+                  if (heading) {
+                    const n = heading[1].length;
+                    if ((n === 2 || n === 3) && names.test(heading[2])) { level = level ? Math.min(level, n) : n; hasList = true; }
+                    else if (n <= level) level = 0;
+                  } else if (bold) {
+                    if (/^\s*(\\?\[AC\\?\]|done when\b)/i.test(bold[2])) { level = level || BOLD; hasList = true; }
+                    else if (level === BOLD && (/:\s*$/.test(bold[2]) || /^\s*(?::|$)/.test(bold[3]))) level = 0;
+                  }
                 }
-                const heading = text.match(/^ {0,3}(#{1,6})\s+(.*)$/);
-                if (heading) {
-                  const n = heading[1].length;
-                  if ((n === 2 || n === 3) && names.test(heading[2])) { level = level ? Math.min(level, n) : n; hasList = true; }
-                  else if (n <= level) level = 0;
-                  continue;
-                }
-                const bold = text.match(/^ {0,3}(\*\*|__)(.+?)\1(.*)$/);
-                if (bold) {
-                  if (/^\s*(\\?\[AC\\?\]|done when\b)/i.test(bold[2])) { level = level || BOLD; hasList = true; }
-                  else if (level === BOLD && (/:\s*$/.test(bold[2]) || /^\s*:?\s*$/.test(bold[3]) || /^\s*:/.test(bold[3]))) level = 0;
-                  continue;
-                }
-                const box = text.match(/^\s*(?:>\s*|(?:[-*+]|\d+[.)])\s+)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s+(.*))?$/d);
-                if (box) boxes.push({ ticked: box[1] !== ' ', at: at + box.indices[1][0], text: (box[2] || '').trim(), listed: level > 0 });
+
+                open += [...line.matchAll(/(?:^|[^\w`])(?:[-*+]|\d+[.)])\s+\[\s\]/g)].length;
+                const box = line.match(/^([\s>]*(?:(?:[-*+]|\d+[.)])[\s>]+)+\[)([\sxX])\]\s*(.*)$/);
+                if (box) boxes.push({
+                  ticked: /x/i.test(box[2]), at: m.index + box[1].length, text: box[3].trim(), listed: level > 0,
+                  sure: sure && /^ {0,3}[-*+] {1,4}\[[ xX]\]\s/.test(line), hidden: hidden || !!fence,
+                });
               }
-              return { boxes, hasList };
+              return { boxes, open, hasList };
             };
             const isLive = b => /^(AC-\d+:?\s*)?verified in production\.?$/i.test(b.text);
+            // Empty when the card has one clear production box at the end of its list, else what is wrong.
+            const badList = ({ boxes }) => {
+              const live = boxes.filter(isLive), listed = boxes.filter(b => b.listed);
+              if (!live.length) return 'no "Verified in production" box';
+              if (live.length > 1) return 'more than one "Verified in production" box';
+              if (!live[0].sure) return 'the "Verified in production" box is not a plain bullet outside code, quotes and comments';
+              return live[0] === listed[listed.length - 1] ? '' : 'the "Verified in production" box is not the last box of a done-when list';
+            };
             // Empty when the card is ready to close, else the reason it is not.
             const notReady = body => {
-              const { boxes } = readCard(body);
-              const listed = boxes.filter(b => b.listed);
-              const open = boxes.filter(b => !b.ticked).length;
-              if (!listed.length) return 'no boxes in a done-when list';
-              if (open) return `${open} box(es) not ticked`;
-              return isLive(listed[listed.length - 1]) ? '' : 'the last box is not "Verified in production"';
+              const card = readCard(body);
+              return badList(card) || (card.open ? `${card.open} box(es) not ticked` : '');
             };
             // --- end shared
 
@@ -175,8 +190,9 @@ jobs:
 
                 // A tick from before this merge proves nothing about production. Take it back, and change nothing else.
                 const { data: now } = await github.rest.issues.get({ owner, repo, issue_number: n });
-                const { boxes, hasList } = readCard(now.body);
-                const early = boxes.filter(b => b.ticked && isLive(b));
+                const read = readCard(now.body);
+                const { boxes, hasList } = read;
+                const early = boxes.filter(b => b.ticked && !b.hidden && isLive(b));
                 if (early.length) {
                   let body = now.body;
                   for (const b of early) body = `${body.slice(0, b.at)} ${body.slice(b.at + 1)}`;
@@ -185,17 +201,16 @@ jobs:
                 await label();
                 marked.push(`#${n}`);
 
-                const listed = boxes.filter(b => b.listed);
                 const open = boxes.filter(b => !b.ticked && !isLive(b));
                 // Card text goes back out as inline code, so it cannot ping people or add markup.
                 const quote = t => '`' + (t.replace(/`/g, "'").slice(0, 200) || '(empty)') + '`';
                 const out = [marker, `Merged to main in ${kind} #${pr.number}.`, ''];
                 if (early.length) out.push('"Verified in production" was ticked before this merge, so it is unticked again.', '');
                 if (!hasList) out.push(`This card has no done-when list. Add a \`## Done when [AC]\` heading with ${LIVE_BOX} as its last line.`, '');
-                else if (!listed.length || !isLive(listed[listed.length - 1]))
-                  out.push(`${boxes.some(isLive) ? 'Move' : 'Add'} ${LIVE_BOX} ${boxes.some(isLive) ? 'to' : 'as'} the last line of this card's done-when list.`, '');
-                out.push('Once the deploy finishes, check it live, then tick the last box, "Verified in production". The card closes once every box is ticked and no sub-issue is open.');
-                if (open.length) out.push('', 'Other boxes still open:', ...open.slice(0, 50).map(b => `- ${quote(b.text)}`));
+                else if (!boxes.some(isLive)) out.push(`Add ${LIVE_BOX} as the last line of this card's done-when list.`, '');
+                else if (badList(read)) out.push(`Move ${LIVE_BOX} to the last line of this card's done-when list. Keep only one, outside code, quotes and comments.`, '');
+                out.push('Once the deploy finishes, check it live. Tick every other box first, then "Verified in production". That last tick closes the card.');
+                if (open.length) out.push('', 'Other boxes still open (boxes in code samples and comments count too):', ...open.slice(0, 50).map(b => `- ${quote(b.text)}`));
                 if (open.length > 50) out.push(`- and ${open.length - 50} more`);
                 await github.rest.issues.createComment({ owner, repo, issue_number: n, body: out.join('\n') });
                 core.info(`#${n} marked ${LABEL}`);
@@ -235,93 +250,108 @@ jobs:
             const TYPES = ['Feature', 'Task', 'Bug', 'Documentation', 'Spike', 'Security'];
 
             // --- shared (keep both copies identical; the test compares them)
-            // Finds every checkbox and marks the ones in the done-when list. That list starts at a ## or ### heading,
-            // or a bold label, that says [AC] or "Done when". A heading's list ends at the next heading of the same or
-            // a higher level; a bold label's list ends at any heading or the next bold label.
-            // Closed code fences and HTML comments are skipped. An unclosed one counts as text, so it hides nothing.
+            // Reads the checkboxes. Two rules keep a doubtful card open:
+            // 1. Every unticked box counts, wherever it is: code samples, quotes and comments too.
+            // 2. The production box counts only as a plain bullet that surely renders. `sure` turns false inside code,
+            //    comments and raw HTML, and for the rest of the card once a fence is hard to follow.
+            // The done-when list starts at a ## or ### heading, or a bold label, that says [AC] or "Done when". A heading's
+            // list ends at the next heading of the same or a higher level; a bold label's at any heading or bold label.
             const readCard = body => {
-              const rows = [...(body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)].map(m => {
-                const quote = m[1].match(/^(?: {0,3}>[ \t]?)*/)[0];
-                const text = m[1].slice(quote.length);
-                return { at: m.index + quote.length, depth: quote.split('>').length, indent: text.search(/\S|$/), text };
-              });
-              const blockEnd = (i, isEnd) => {
-                for (let j = i + 1; j < rows.length; j++) {
-                  if (rows[j].depth !== rows[i].depth || (rows[j].text.trim() && rows[j].indent < rows[i].indent)) return 0;
-                  if (isEnd(rows[j].text)) return j;
-                }
-                return 0;
-              };
               const names = /\\?\[AC\\?\]|\bdone when\b/i, BOLD = 7;
               const boxes = [];
-              let level = 0, hasList = false;
-              for (let i = 0; i < rows.length; i++) {
-                const { text, at } = rows[i];
-                const fence = text.match(/^\s*(`{3,}(?!.*`)|~{3,})/);
+              let open = 0, level = 0, hasList = false, fence = null, comment = false, html = false, lost = false;
+              for (const m of (body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
+                const line = m[1];
+                const pad = line.match(/^[\s>]*/)[0];
+                const lead = line.match(/^(?:[\s>]|(?:[-*+]|\d+[.)])(?=\s))*/)[0];
+                const rest = line.slice(lead.length);
+                const quotes = t => t.split('>').length;
+                const run = rest.match(/^(`{3,}|~{3,})(.*)$/);
+                const hidden = !!fence || comment || html;
                 if (fence) {
-                  const f = fence[1];
-                  const end = blockEnd(i, t => { const c = t.trim(); return c.length >= f.length && c === f[0].repeat(c.length); });
-                  if (end) { i = end; continue; }
+                  // Left the quote or list item that holds the fence: a renderer ends the fence there.
+                  if (quotes(pad) < fence.quotes || (pad !== line && pad.length < fence.col)) lost = true;
+                  if (run && run[1][0] === fence.mark && run[1].length >= fence.size) {
+                    if (!run[2].trim() && lead === pad && pad.length === fence.col) fence = null;
+                    else lost = true;
+                  }
+                } else if (run && !(run[1][0] === '`' && run[2].includes('`'))) {
+                  if (comment || html || lead.includes('\t')) lost = true;
+                  fence = { mark: run[1][0], size: run[1].length, col: lead.length, quotes: quotes(lead) };
+                } else {
+                  if (/^<(?:pre|script|style|textarea|\?|!\[)/i.test(rest)) lost = true;
+                  if (!line.trim()) html = false;
+                  else if (/^<\/?[a-z][\w-]*(?:[\s/>]|$)/i.test(rest)) html = true;
+                  const from = line.lastIndexOf('<!--'), to = line.lastIndexOf('-->');
+                  if (from > to) comment = true;
+                  else if (to >= 0) comment = false;
                 }
-                if (/^ {0,3}<!--/.test(text)) {
-                  if (text.includes('-->')) continue;
-                  const end = blockEnd(i, t => t.includes('-->'));
-                  if (end) { i = end; continue; }
+                const sure = !hidden && !fence && !comment && !html && !lost;
+
+                if (!hidden && !fence) {
+                  const text = line.replace(/^(?: {0,3}>[ \t]?)*/, '');
+                  const heading = text.match(/^ {0,3}(#{1,6})\s+(.*)$/);
+                  const bold = text.match(/^ {0,3}(\*\*|__)(.+?)\1(.*)$/);
+                  if (heading) {
+                    const n = heading[1].length;
+                    if ((n === 2 || n === 3) && names.test(heading[2])) { level = level ? Math.min(level, n) : n; hasList = true; }
+                    else if (n <= level) level = 0;
+                  } else if (bold) {
+                    if (/^\s*(\\?\[AC\\?\]|done when\b)/i.test(bold[2])) { level = level || BOLD; hasList = true; }
+                    else if (level === BOLD && (/:\s*$/.test(bold[2]) || /^\s*(?::|$)/.test(bold[3]))) level = 0;
+                  }
                 }
-                const heading = text.match(/^ {0,3}(#{1,6})\s+(.*)$/);
-                if (heading) {
-                  const n = heading[1].length;
-                  if ((n === 2 || n === 3) && names.test(heading[2])) { level = level ? Math.min(level, n) : n; hasList = true; }
-                  else if (n <= level) level = 0;
-                  continue;
-                }
-                const bold = text.match(/^ {0,3}(\*\*|__)(.+?)\1(.*)$/);
-                if (bold) {
-                  if (/^\s*(\\?\[AC\\?\]|done when\b)/i.test(bold[2])) { level = level || BOLD; hasList = true; }
-                  else if (level === BOLD && (/:\s*$/.test(bold[2]) || /^\s*:?\s*$/.test(bold[3]) || /^\s*:/.test(bold[3]))) level = 0;
-                  continue;
-                }
-                const box = text.match(/^\s*(?:>\s*|(?:[-*+]|\d+[.)])\s+)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s+(.*))?$/d);
-                if (box) boxes.push({ ticked: box[1] !== ' ', at: at + box.indices[1][0], text: (box[2] || '').trim(), listed: level > 0 });
+
+                open += [...line.matchAll(/(?:^|[^\w`])(?:[-*+]|\d+[.)])\s+\[\s\]/g)].length;
+                const box = line.match(/^([\s>]*(?:(?:[-*+]|\d+[.)])[\s>]+)+\[)([\sxX])\]\s*(.*)$/);
+                if (box) boxes.push({
+                  ticked: /x/i.test(box[2]), at: m.index + box[1].length, text: box[3].trim(), listed: level > 0,
+                  sure: sure && /^ {0,3}[-*+] {1,4}\[[ xX]\]\s/.test(line), hidden: hidden || !!fence,
+                });
               }
-              return { boxes, hasList };
+              return { boxes, open, hasList };
             };
             const isLive = b => /^(AC-\d+:?\s*)?verified in production\.?$/i.test(b.text);
+            // Empty when the card has one clear production box at the end of its list, else what is wrong.
+            const badList = ({ boxes }) => {
+              const live = boxes.filter(isLive), listed = boxes.filter(b => b.listed);
+              if (!live.length) return 'no "Verified in production" box';
+              if (live.length > 1) return 'more than one "Verified in production" box';
+              if (!live[0].sure) return 'the "Verified in production" box is not a plain bullet outside code, quotes and comments';
+              return live[0] === listed[listed.length - 1] ? '' : 'the "Verified in production" box is not the last box of a done-when list';
+            };
             // Empty when the card is ready to close, else the reason it is not.
             const notReady = body => {
-              const { boxes } = readCard(body);
-              const listed = boxes.filter(b => b.listed);
-              const open = boxes.filter(b => !b.ticked).length;
-              if (!listed.length) return 'no boxes in a done-when list';
-              if (open) return `${open} box(es) not ticked`;
-              return isLive(listed[listed.length - 1]) ? '' : 'the last box is not "Verified in production"';
+              const card = readCard(body);
+              return badList(card) || (card.open ? `${card.open} box(es) not ticked` : '');
             };
             // --- end shared
 
             const stay = why => core.info(`#${n} stays open: ${why}.`);
-            // Only the edit that completes the list may close. This keeps a reopened card open through other edits.
             const before = context.payload.changes && context.payload.changes.body;
             if (!before) return stay('the body did not change');
-            if (!notReady(before.from)) return stay('the list was already complete before this edit; untick the last box and tick it again');
             const after = notReady(context.payload.issue.body);
             if (after) return stay(after);
+            // Only the edit that ticks the production box may close. An old tick on a reopened card proves nothing.
+            const was = readCard(before.from).boxes.filter(isLive);
+            if (was.length !== 1 || was[0].ticked) return stay('this edit did not tick "Verified in production"; untick it and tick it again');
 
             // Read the card again: it may have changed since this run started.
             const { data: card } = await github.rest.issues.get({ owner, repo, issue_number: n });
             const type = card.type ? card.type.name : null;
             if (card.number !== n || card.pull_request) return stay('not a card in this repo');
             if (card.state !== 'open') { core.info(`#${n} is already closed.`); return; }
+            // An old run started again by hand must not close a card that was reopened since.
+            if (card.state_reason === 'reopened' && context.payload.issue.state_reason !== 'reopened') return stay('it was reopened after this edit');
             if (!(card.labels || []).some(l => (l.name || l) === LABEL)) return stay(`no label ${LABEL}`);
             if (!TYPES.includes(type)) return stay(type ? `type ${type} is never closed here` : 'no issue type');
             const now = notReady(card.body);
             if (now) return stay(now);
 
+            // A parent card is closed by hand, even when all its sub-issues are closed. The total also counts sub-issues
+            // in repos this token cannot read.
             const subs = await github.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues', { owner, repo, issue_number: n, per_page: 100 });
-            const openSubs = subs.filter(s => s.state === 'open').length;
-            if (openSubs) return stay(`${openSubs} sub-issue(s) still open`);
-            // The total can count sub-issues in repos this token cannot read. Then trust the summary.
-            const sum = card.sub_issues_summary;
-            if (sum && sum.total > subs.length && sum.completed < sum.total) return stay('a sub-issue in another repo may still be open');
+            if (subs.length || (card.sub_issues_summary && card.sub_issues_summary.total > 0)) return stay('it is a parent card; close it by hand');
 
             await github.rest.issues.update({ owner, repo, issue_number: n, state: 'closed', state_reason: 'completed' });
             await github.rest.issues.createComment({ owner, repo, issue_number: n, body: 'Closed: every box is ticked and the work is verified in production.' });
