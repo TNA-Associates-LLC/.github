@@ -18,6 +18,9 @@ lines.forEach((line, i) => {
 const AsyncFunction = (async () => {}).constructor;
 const [mark, close] = scripts.map(s => new AsyncFunction('github', 'context', 'core', s));
 
+// The close script acts only on a first run.
+process.env.GITHUB_RUN_ATTEMPT = '1';
+
 const REPO = 'org/site';
 const type = name => (name ? { name } : null);
 const card = (number, over = {}) => ({
@@ -249,7 +252,24 @@ const tests = {
     await w.edit(12);
     assert.equal(w.calls.length, 2);
   },
-  'an old run started again does not close a card reopened since': async () => {
+  'a re-run never closes, also after a second reopen': async () => {
+    const c = card(12, { labels: RELEASED, body: DONE });
+    const w = world({ cards: [c] });
+    const reopen = () => Object.assign(c, { state: 'open', state_reason: 'reopened' });
+    await w.edit(12);
+    assert.equal(c.state, 'closed');
+    reopen();
+    await w.edit(12, undefined, { state_reason: 'reopened' });
+    assert.equal(c.state, 'closed');
+    reopen();
+    for (const attempt of ['2', undefined]) {
+      if (attempt) process.env.GITHUB_RUN_ATTEMPT = attempt; else delete process.env.GITHUB_RUN_ATTEMPT;
+      try { await w.edit(12, undefined, { state_reason: 'reopened' }); } finally { process.env.GITHUB_RUN_ATTEMPT = '1'; }
+      assert.equal(c.state, 'open');
+    }
+    assert.match(w.log.join(), /this is a re-run/);
+  },
+  'a run that started late does not close a card reopened since': async () => {
     const w = world({ cards: [card(12, { labels: RELEASED, body: DONE, state_reason: 'reopened' })] });
     await w.edit(12);
     assert.deepEqual(w.calls, []);
@@ -299,6 +319,10 @@ const staysOpen = {
   'an unticked box after a one-line ```x```': [OPEN, { body: `## [AC]\n\`\`\`x\`\`\`\n- [ ] one\n\`\`\`x\`\`\`\n${LIVE}` }],
   'an unticked sample box in a code fence': [OPEN, { body: `\`\`\`md\n- [ ] sample\n\`\`\`\n${DONE}` }],
   'an unticked box in a comment': [OPEN, { body: `<!--\n- [ ] sample\n-->\n\n${DONE}` }],
+  'an unticked box in inline code': [OPEN, { body: `## Done when [AC]\n- [x] AC-1 comment shows \`- [ ] item\`\n${LIVE}` }],
+  'an unticked box in inline code inside a fence': [OPEN, { body: `\`\`\`\n\`- [ ] item\`\n\`\`\`\n${DONE}` }],
+  'an unticked box right after a word in a comment': [OPEN, { body: `<!--todo- [ ] item-->\n\n${DONE}` }],
+  'an unticked box on the line after its bullet': [OPEN, { body: `## [AC]\n-\n  [ ] one\n${LIVE}` }],
   'an unticked box in a footnote': [OPEN, { body: `${DONE}\n[^1]: - [ ] one` }],
   'review case: a fence that opens on a list line': [/not ticked|not a plain/, { body: `## [AC]\n1. \`\`\`bash\n   npm test\n   \`\`\`\n   - [ ] passes\n   \`\`\`\n   output\n   \`\`\`\n${LIVE}` }],
   'review case: an indented line of backticks inside a fence': [/not ticked|not a plain/, { body: `## [AC]\n\`\`\`\ncode\n    \`\`\`\n\`\`\`\n- [ ] one\n\`\`\`\nx\n\`\`\`\n${LIVE}` }],

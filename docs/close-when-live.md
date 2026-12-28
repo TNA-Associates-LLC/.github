@@ -23,8 +23,9 @@ The first run needs the caller file to be in the release itself. Earlier release
 
 - Parent cards never close this way, even when all their sub-issues are closed. Close them by hand.
 - Cards in other repos: listed in the run summary. Close them by hand.
-- Every unticked box keeps a card open, also a sample box in code or in a comment.
+- Every unticked box keeps a card open, also a sample box in code, in inline code or in a comment.
 - Production box ticked before the others, or a reopened card: untick it and tick it again.
+- A re-run never closes a card. If a close run failed, untick the box and tick it again.
 - Over 800 commits in one release: the run fails and says how many it read. Check the rest by hand.
 - Merges and edits made with a workflow's own `GITHUB_TOKEN` start no run.
 

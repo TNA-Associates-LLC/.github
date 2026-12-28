@@ -15,6 +15,6 @@ Every live repo in this organization has these twelve labels, with the same name
 | `path:hotfix` | `8b0000` | Urgent fix: hotfix/ branch, PR straight into main on Nick's go |
 | `wo:antigravity` | `2563eb` | Work order: runs in Antigravity App |
 | `wo:claude` | `ec4899` | Work order: runs in an external Claude session |
-| `released` | `0e8a16` | Live in production. Added by release-closer when the issue closes (closed = live) |
+| `released` | `0e8a16` | Merged to main in a release. Added at that merge; the card stays open until checked live |
 
 GitHub doesn't read this file. To change a label, change this table first, then every repo and the organization's default labels.
