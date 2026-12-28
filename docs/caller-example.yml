@@ -1,0 +1,24 @@
+# Cards close only after a check in production. Setup, limits and undo:
+# https://github.com/TNA-Associates-LLC/.github/blob/main/docs/close-when-live.md
+# Copy to .github/workflows/close-when-live.yml. If the repo has an older release-closer.yml, delete it in the same PR.
+name: close-when-live
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  issues:
+    types: [edited]
+
+permissions: {}
+
+jobs:
+  close-when-live:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
+      (github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'released'))
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: TNA-Associates-LLC/.github/.github/workflows/close-when-live.yml@main
