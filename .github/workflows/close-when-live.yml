@@ -1,0 +1,328 @@
+# Reusable workflow: a card (issue) closes only after someone checked its work in production.
+#
+#   1. mark-released   A PR merges into main. Every open card its work names with "Part of #n" gets the label
+#                      `released` and one comment that asks for a live check. Nothing closes. A "Verified in
+#                      production" box ticked before the merge is unticked.
+#   2. close-verified  Someone edits a `released` card. The edit that ticks the last open box closes the card,
+#                      if the done-when list ends with "Verified in production". Otherwise the log says why not.
+#
+# Caller file: docs/caller-example.yml. Setup, limits and undo: docs/close-when-live.md. Tests: node test/run.mjs.
+# The caller's token reaches only the caller's repo, so cards in other repos are listed for a person to close.
+# Card and PR text is read inside the scripts only. Never put a github.event expression into a script.
+name: close-when-live
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  mark-released:
+    name: mark released
+    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    concurrency:
+      group: close-when-live-release-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            if (!pr || !pr.merged || pr.base.ref !== 'main') { core.info('Not a merge into main; nothing to do.'); return; }
+            const LABEL = 'released';
+            const TYPES = ['Feature', 'Task', 'Bug', 'Documentation', 'Spike', 'Security'];
+            // One request per commit, and the token has 1,000 requests an hour per repo.
+            const MAX_COMMITS = 800;
+            const LIVE_BOX = '`- [ ] Verified in production`';
+            const kind = pr.head.ref.startsWith('hotfix/') ? 'hotfix' : 'release';
+            const marker = `<!-- close-when-live #${pr.number} -->`;
+            const problems = [];
+
+            // --- shared (keep both copies identical; the test compares them)
+            // Finds every checkbox and marks the ones in the done-when list. That list starts at a ## or ### heading,
+            // or a bold label, that says [AC] or "Done when". A heading's list ends at the next heading of the same or
+            // a higher level; a bold label's list ends at any heading or the next bold label.
+            // Closed code fences and HTML comments are skipped. An unclosed one counts as text, so it hides nothing.
+            const readCard = body => {
+              const rows = [...(body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)].map(m => {
+                const quote = m[1].match(/^(?: {0,3}>[ \t]?)*/)[0];
+                const text = m[1].slice(quote.length);
+                return { at: m.index + quote.length, depth: quote.split('>').length, indent: text.search(/\S|$/), text };
+              });
+              const blockEnd = (i, isEnd) => {
+                for (let j = i + 1; j < rows.length; j++) {
+                  if (rows[j].depth !== rows[i].depth || (rows[j].text.trim() && rows[j].indent < rows[i].indent)) return 0;
+                  if (isEnd(rows[j].text)) return j;
+                }
+                return 0;
+              };
+              const names = /\\?\[AC\\?\]|\bdone when\b/i, BOLD = 7;
+              const boxes = [];
+              let level = 0, hasList = false;
+              for (let i = 0; i < rows.length; i++) {
+                const { text, at } = rows[i];
+                const fence = text.match(/^\s*(`{3,}(?!.*`)|~{3,})/);
+                if (fence) {
+                  const f = fence[1];
+                  const end = blockEnd(i, t => { const c = t.trim(); return c.length >= f.length && c === f[0].repeat(c.length); });
+                  if (end) { i = end; continue; }
+                }
+                if (/^ {0,3}<!--/.test(text)) {
+                  if (text.includes('-->')) continue;
+                  const end = blockEnd(i, t => t.includes('-->'));
+                  if (end) { i = end; continue; }
+                }
+                const heading = text.match(/^ {0,3}(#{1,6})\s+(.*)$/);
+                if (heading) {
+                  const n = heading[1].length;
+                  if ((n === 2 || n === 3) && names.test(heading[2])) { level = level ? Math.min(level, n) : n; hasList = true; }
+                  else if (n <= level) level = 0;
+                  continue;
+                }
+                const bold = text.match(/^ {0,3}(\*\*|__)(.+?)\1(.*)$/);
+                if (bold) {
+                  if (/^\s*(\\?\[AC\\?\]|done when\b)/i.test(bold[2])) { level = level || BOLD; hasList = true; }
+                  else if (level === BOLD && (/:\s*$/.test(bold[2]) || /^\s*:?\s*$/.test(bold[3]) || /^\s*:/.test(bold[3]))) level = 0;
+                  continue;
+                }
+                const box = text.match(/^\s*(?:>\s*|(?:[-*+]|\d+[.)])\s+)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s+(.*))?$/d);
+                if (box) boxes.push({ ticked: box[1] !== ' ', at: at + box.indices[1][0], text: (box[2] || '').trim(), listed: level > 0 });
+              }
+              return { boxes, hasList };
+            };
+            const isLive = b => /^(AC-\d+:?\s*)?verified in production\.?$/i.test(b.text);
+            // Empty when the card is ready to close, else the reason it is not.
+            const notReady = body => {
+              const { boxes } = readCard(body);
+              const listed = boxes.filter(b => b.listed);
+              const open = boxes.filter(b => !b.ticked).length;
+              if (!listed.length) return 'no boxes in a done-when list';
+              if (open) return `${open} box(es) not ticked`;
+              return isLive(listed[listed.length - 1]) ? '' : 'the last box is not "Verified in production"';
+            };
+            // --- end shared
+
+            // 1. Every PR this merge shipped: a merged PR whose own merge commit is part of it, plus this PR.
+            // The base is main just before this merge: the first parent of the merge commit.
+            const { data: merge } = await github.rest.git.getCommit({ owner, repo, commit_sha: pr.merge_commit_sha });
+            const basehead = `${merge.parents[0].sha}...${pr.head.sha}`;
+            const shas = new Set();
+            let total = 0;
+            for (let page = 1; page <= MAX_COMMITS / 100; page++) {
+              const { data } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead, per_page: 100, page });
+              total = data.total_commits;
+              for (const c of data.commits) shas.add(c.sha);
+              if (shas.size >= total || !data.commits.length) break;
+            }
+            if (shas.size < total) problems.push(`Read ${shas.size} of ${total} commits. Check the cards of the others by hand.`);
+            const prs = new Map([[pr.number, pr]]);
+            const queue = [...shas];
+            while (queue.length) {
+              await Promise.all(queue.splice(0, 10).map(async sha => {
+                try {
+                  const found = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, { owner, repo, commit_sha: sha, per_page: 100 });
+                  for (const p of found) if (p.merged_at && p.number !== pr.number && shas.has(p.merge_commit_sha)) prs.set(p.number, p);
+                } catch (e) { problems.push(`Commit ${sha}: could not read its PRs (${e.status || 'error'}).`); }
+              }));
+            }
+
+            // 2. Their "Part of" lines: #12, owner/repo#12 or an issue URL, one or more per line, bold or not.
+            const cards = new Set(), elsewhere = new Set(), noLine = [];
+            const here = `${owner}/${repo}`.toLowerCase();
+            const ref = String.raw`(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/|([\w.-]+\/[\w.-]+)?#)(\d+)\b`;
+            const more = String.raw`[ \t]*[,;&]?[ \t]*(?:and[ \t]+)?(?:part of[ \t]+)?`;
+            const partOf = new RegExp(String.raw`^[ \t]*(?:[-*+][ \t]+)?part of:?[ \t]*(${ref}(?:${more}${ref})*)`, 'gim');
+            for (const p of prs.values()) {
+              const text = (p.body || '').replace(/<!--[\s\S]*?-->/g, '').replace(/\*\*/g, '');
+              const refs = [...text.matchAll(partOf)].flatMap(m => [...m[1].matchAll(new RegExp(ref, 'gi'))]);
+              for (const [, fromUrl, fromShort, n] of refs) {
+                const where = fromUrl || fromShort;
+                if (!where || where.toLowerCase() === here) cards.add(Number(n));
+                else elsewhere.add(`${where}#${n}`);
+              }
+              if (!refs.length) noLine.push(`#${p.number}`);
+            }
+            core.info(`PR #${pr.number} shipped ${prs.size} PR(s) that name ${cards.size} card(s) here and ${elsewhere.size} elsewhere.`);
+
+            // 3. Label each card and ask once for the live check.
+            const marked = [], parents = [], skipped = [];
+            const skip = (n, why) => { skipped.push(`#${n}: ${why}`); core.info(`#${n} skipped: ${why}`); };
+            for (const n of cards) {
+              try {
+                const { data: card } = await github.rest.issues.get({ owner, repo, issue_number: n });
+                if (card.number !== n || (card.repository_url && !card.repository_url.toLowerCase().endsWith(`/repos/${here}`))) { skip(n, 'moved to another repo'); continue; }
+                if (card.pull_request) { skip(n, 'a pull request, not a card'); continue; }
+                const type = card.type ? card.type.name : null;
+                if (!TYPES.includes(type)) { skip(n, type ? `type ${type} is never closed here` : 'no issue type; set one, then handle it by hand'); continue; }
+                if (card.state !== 'open') { skip(n, 'already closed'); continue; }
+                if (card.sub_issues_summary && card.sub_issues_summary.total > 0) { parents.push(`#${n}`); core.info(`#${n} is a parent card`); continue; }
+
+                const label = () => github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [LABEL] });
+                const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: n, per_page: 100 });
+                if (comments.some(c => c.user && c.user.type === 'Bot' && (c.body || '').includes(marker))) {
+                  await label();
+                  marked.push(`#${n}`);
+                  core.info(`#${n} already has its comment`);
+                  continue;
+                }
+
+                // A tick from before this merge proves nothing about production. Take it back, and change nothing else.
+                const { data: now } = await github.rest.issues.get({ owner, repo, issue_number: n });
+                const { boxes, hasList } = readCard(now.body);
+                const early = boxes.filter(b => b.ticked && isLive(b));
+                if (early.length) {
+                  let body = now.body;
+                  for (const b of early) body = `${body.slice(0, b.at)} ${body.slice(b.at + 1)}`;
+                  await github.rest.issues.update({ owner, repo, issue_number: n, body });
+                }
+                await label();
+                marked.push(`#${n}`);
+
+                const listed = boxes.filter(b => b.listed);
+                const open = boxes.filter(b => !b.ticked && !isLive(b));
+                // Card text goes back out as inline code, so it cannot ping people or add markup.
+                const quote = t => '`' + (t.replace(/`/g, "'").slice(0, 200) || '(empty)') + '`';
+                const out = [marker, `Merged to main in ${kind} #${pr.number}.`, ''];
+                if (early.length) out.push('"Verified in production" was ticked before this merge, so it is unticked again.', '');
+                if (!hasList) out.push(`This card has no done-when list. Add a \`## Done when [AC]\` heading with ${LIVE_BOX} as its last line.`, '');
+                else if (!listed.length || !isLive(listed[listed.length - 1]))
+                  out.push(`${boxes.some(isLive) ? 'Move' : 'Add'} ${LIVE_BOX} ${boxes.some(isLive) ? 'to' : 'as'} the last line of this card's done-when list.`, '');
+                out.push('Once the deploy finishes, check it live, then tick the last box, "Verified in production". The card closes once every box is ticked and no sub-issue is open.');
+                if (open.length) out.push('', 'Other boxes still open:', ...open.slice(0, 50).map(b => `- ${quote(b.text)}`));
+                if (open.length > 50) out.push(`- and ${open.length - 50} more`);
+                await github.rest.issues.createComment({ owner, repo, issue_number: n, body: out.join('\n') });
+                core.info(`#${n} marked ${LABEL}`);
+              } catch (e) {
+                if ([301, 404, 410].includes(e.status)) skip(n, 'not found in this repo');
+                else problems.push(`#${n}: not finished (${e.status || 'error'}). Run this job again.`);
+              }
+            }
+
+            // 4. Run summary.
+            const list = a => (a.length ? a : ['none']);
+            core.summary.addHeading(`Merged to main in ${kind} #${pr.number}`, 2);
+            core.summary.addRaw('\nCards waiting for a live check:\n').addList(list(marked));
+            core.summary.addRaw('\nParent cards, to close by hand:\n').addList(list(parents));
+            core.summary.addRaw('\nCards in other repos, to close by hand:\n').addList(list([...elsewhere]));
+            core.summary.addRaw('\nCards left alone:\n').addList(list(skipped));
+            core.summary.addRaw('\nPRs with no "Part of" line:\n').addList(list(noLine));
+            if (problems.length) core.summary.addRaw('\nProblems:\n').addList(problems);
+            await core.summary.write();
+            if (problems.length) core.setFailed(problems.join('\n'));
+
+  # No concurrency group here: a group drops the older waiting run, and that could be the edit that closes the card.
+  close-verified:
+    name: close verified
+    if: github.event_name == 'issues' && github.event.action == 'edited' && github.event.changes.body && github.event.issue.state == 'open' && contains(github.event.issue.labels.*.name, 'released')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const n = context.payload.issue.number;
+            const LABEL = 'released';
+            const TYPES = ['Feature', 'Task', 'Bug', 'Documentation', 'Spike', 'Security'];
+
+            // --- shared (keep both copies identical; the test compares them)
+            // Finds every checkbox and marks the ones in the done-when list. That list starts at a ## or ### heading,
+            // or a bold label, that says [AC] or "Done when". A heading's list ends at the next heading of the same or
+            // a higher level; a bold label's list ends at any heading or the next bold label.
+            // Closed code fences and HTML comments are skipped. An unclosed one counts as text, so it hides nothing.
+            const readCard = body => {
+              const rows = [...(body || '').matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)].map(m => {
+                const quote = m[1].match(/^(?: {0,3}>[ \t]?)*/)[0];
+                const text = m[1].slice(quote.length);
+                return { at: m.index + quote.length, depth: quote.split('>').length, indent: text.search(/\S|$/), text };
+              });
+              const blockEnd = (i, isEnd) => {
+                for (let j = i + 1; j < rows.length; j++) {
+                  if (rows[j].depth !== rows[i].depth || (rows[j].text.trim() && rows[j].indent < rows[i].indent)) return 0;
+                  if (isEnd(rows[j].text)) return j;
+                }
+                return 0;
+              };
+              const names = /\\?\[AC\\?\]|\bdone when\b/i, BOLD = 7;
+              const boxes = [];
+              let level = 0, hasList = false;
+              for (let i = 0; i < rows.length; i++) {
+                const { text, at } = rows[i];
+                const fence = text.match(/^\s*(`{3,}(?!.*`)|~{3,})/);
+                if (fence) {
+                  const f = fence[1];
+                  const end = blockEnd(i, t => { const c = t.trim(); return c.length >= f.length && c === f[0].repeat(c.length); });
+                  if (end) { i = end; continue; }
+                }
+                if (/^ {0,3}<!--/.test(text)) {
+                  if (text.includes('-->')) continue;
+                  const end = blockEnd(i, t => t.includes('-->'));
+                  if (end) { i = end; continue; }
+                }
+                const heading = text.match(/^ {0,3}(#{1,6})\s+(.*)$/);
+                if (heading) {
+                  const n = heading[1].length;
+                  if ((n === 2 || n === 3) && names.test(heading[2])) { level = level ? Math.min(level, n) : n; hasList = true; }
+                  else if (n <= level) level = 0;
+                  continue;
+                }
+                const bold = text.match(/^ {0,3}(\*\*|__)(.+?)\1(.*)$/);
+                if (bold) {
+                  if (/^\s*(\\?\[AC\\?\]|done when\b)/i.test(bold[2])) { level = level || BOLD; hasList = true; }
+                  else if (level === BOLD && (/:\s*$/.test(bold[2]) || /^\s*:?\s*$/.test(bold[3]) || /^\s*:/.test(bold[3]))) level = 0;
+                  continue;
+                }
+                const box = text.match(/^\s*(?:>\s*|(?:[-*+]|\d+[.)])\s+)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s+(.*))?$/d);
+                if (box) boxes.push({ ticked: box[1] !== ' ', at: at + box.indices[1][0], text: (box[2] || '').trim(), listed: level > 0 });
+              }
+              return { boxes, hasList };
+            };
+            const isLive = b => /^(AC-\d+:?\s*)?verified in production\.?$/i.test(b.text);
+            // Empty when the card is ready to close, else the reason it is not.
+            const notReady = body => {
+              const { boxes } = readCard(body);
+              const listed = boxes.filter(b => b.listed);
+              const open = boxes.filter(b => !b.ticked).length;
+              if (!listed.length) return 'no boxes in a done-when list';
+              if (open) return `${open} box(es) not ticked`;
+              return isLive(listed[listed.length - 1]) ? '' : 'the last box is not "Verified in production"';
+            };
+            // --- end shared
+
+            const stay = why => core.info(`#${n} stays open: ${why}.`);
+            // Only the edit that completes the list may close. This keeps a reopened card open through other edits.
+            const before = context.payload.changes && context.payload.changes.body;
+            if (!before) return stay('the body did not change');
+            if (!notReady(before.from)) return stay('the list was already complete before this edit; untick the last box and tick it again');
+            const after = notReady(context.payload.issue.body);
+            if (after) return stay(after);
+
+            // Read the card again: it may have changed since this run started.
+            const { data: card } = await github.rest.issues.get({ owner, repo, issue_number: n });
+            const type = card.type ? card.type.name : null;
+            if (card.number !== n || card.pull_request) return stay('not a card in this repo');
+            if (card.state !== 'open') { core.info(`#${n} is already closed.`); return; }
+            if (!(card.labels || []).some(l => (l.name || l) === LABEL)) return stay(`no label ${LABEL}`);
+            if (!TYPES.includes(type)) return stay(type ? `type ${type} is never closed here` : 'no issue type');
+            const now = notReady(card.body);
+            if (now) return stay(now);
+
+            const subs = await github.paginate('GET /repos/{owner}/{repo}/issues/{issue_number}/sub_issues', { owner, repo, issue_number: n, per_page: 100 });
+            const openSubs = subs.filter(s => s.state === 'open').length;
+            if (openSubs) return stay(`${openSubs} sub-issue(s) still open`);
+            // The total can count sub-issues in repos this token cannot read. Then trust the summary.
+            const sum = card.sub_issues_summary;
+            if (sum && sum.total > subs.length && sum.completed < sum.total) return stay('a sub-issue in another repo may still be open');
+
+            await github.rest.issues.update({ owner, repo, issue_number: n, state: 'closed', state_reason: 'completed' });
+            await github.rest.issues.createComment({ owner, repo, issue_number: n, body: 'Closed: every box is ticked and the work is verified in production.' });
+            core.info(`#${n} closed.`);
