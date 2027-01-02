@@ -27,3 +27,5 @@ jobs:
           printf -- '---\nname: sample\nowner: nobody\n---\nBody.\n' > "$t/bad/.claude/agents/sample.md"
           bash scripts/check-claude-config "$t/good"
           if bash scripts/check-claude-config "$t/bad"; then echo "::error::the checker passed a bad file"; exit 1; fi
+      - name: The close-when-live tests pass
+        run: node test/run.mjs
